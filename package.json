@@ -1,6 +1,6 @@
 {
   "name": "youverse-webcam-component",
-  "version": "3.0.1",
+  "version": "4.0.0-beta",
   "description": "This web component is designed to manage selfie photos while incorporating facial detection capabilities.",
   "main": "./js/dist/youverse-webcam.min.js",
   "types": "./js/ts/youverse-webcam.d.ts",

@@ -9,56 +9,126 @@
     <style>
       body {
         margin: 0;
+        font-family: sans-serif;
+      }
+      #status {
+        padding: 12px 16px;
       }
     </style>
   </head>
 
   <body>
-    <div>
-      <youverse-webcam
-        license="Your.Jwt.License"
-        cancel-verification="true"
-        change-camera="true"
-        locale="en"
-      ></youverse-webcam>
-    </div>
+    <div id="mount"></div>
+    <p id="status">Waiting for the capture.</p>
   </body>
 
+  <!--
+    Your BACKEND owns the license and the verdict; this page only forwards sealed bytes.
+    BASE is https://web-sdk.youverse.id/strict/ and X-Api-Key stands for your API key.
+
+    1. Before rendering this page, get a license (one per transaction) and keep its txn:
+         curl -X POST ${BASE}auth-token -H "X-Api-Key: $KEY" -H 'content-type: application/json' \
+              -d '{"customer_bind":"user-48213","txn":"order-8842-a1"}'
+    2. Render this page with that license.
+    3. When this page says the capture was submitted, pull the result (202 = pending, retry after 1 s):
+         curl ${BASE}result/order-8842-a1 -H "X-Api-Key: $KEY"
+       It is a JWT (ES256, keys from ${BASE}public-keys): check typ = yv-result+jwt,
+       aud = youverse-web-result, sub = your customer_bind, txn = your txn, jti = your license's jti,
+       and sid = the sid this page sent you. The verdict is "accept" or "reject".
+    4. The selfie comes once, from ${BASE}result/order-8842-a1/image: check its SHA-256 equals the
+       token's image_sha256. Never take the selfie or the verdict from this page.
+
+    One verdict per transaction: to let the user try again, start at step 1 with a new license and txn.
+  -->
   <script>
+    const params = new URLSearchParams(location.search);
+    const LICENSE = params.get("license") || "Your.Jwt.License";
+    const ATTEST_BASE_URL = "https://web-sdk.youverse.id/strict/";
+    const status = document.getElementById("status");
+
     const EVENT_TYPES = {
       YV_SELFIE_NEXT_STEP: "YV_SELFIE_NEXT_STEP",
       YV_SELFIE_RESPONSE_NEXT_STEP: "YV_SELFIE_RESPONSE_NEXT_STEP",
       YV_SELFIE_CANCEL: "YV_SELFIE_CANCEL",
       YV_SELFIE_RESPONSE_CANCEL: "YV_SELFIE_RESPONSE_CANCEL",
+      YV_SELFIE_BLOCKED_ATTEMPT: "YV_SELFIE_BLOCKED_ATTEMPT",
+      YV_SELFIE_SESSION_ENDED: "YV_SELFIE_SESSION_ENDED",
     };
 
-    function createResponseEvent(responseMessage, eventType) {
-      return new CustomEvent(eventType, {
-        detail: responseMessage,
-      });
+    const webcam = document.createElement("youverse-webcam");
+    webcam.setAttribute("license", LICENSE);
+    webcam.setAttribute("cancel-verification", "true");
+    webcam.setAttribute("change-camera", "true");
+    webcam.setAttribute("locale", "en");
+    document.getElementById("mount").appendChild(webcam);
+
+    // Set once the capture went to the server: the session then ends as "submitted".
+    let submitted = false;
+
+    function isSealed(detail) {
+      return !!detail && typeof detail.sid === "string" && detail.sid !== "" && !!detail.sealed;
     }
 
-    document.addEventListener(
-      EVENT_TYPES.YV_SELFIE_NEXT_STEP,
-      async function (event) {
-        console.log(event.detail);
+    // Posted as is, without credentials. The answer is the same receipt whatever the verdict:
+    // {status: "received"}. Only your backend gets the verdict.
+    async function postSealed(detail) {
+      const response = await fetch(ATTEST_BASE_URL + "integrity/attest/" + encodeURIComponent(detail.sid), {
+        method: "POST",
+        headers: { "Content-Type": "application/octet-stream" },
+        body: detail.sealed,
+        credentials: "omit",
+      });
+      if (!response.ok) throw new Error(`Attest response status: ${response.status}`);
+      const receipt = await response.json();
+      if (!receipt || receipt.status !== "received") throw new Error("Unexpected attest receipt");
+    }
 
-        //Interact with a web component
-        setTimeout(() => {
-          document.dispatchEvent(
-            new CustomEvent(EVENT_TYPES.YV_SELFIE_RESPONSE_NEXT_STEP),
-          );
-        }, 5000);
-      },
-    );
+    // Replace with a call to your backend, which then pulls the result for its txn (step 3).
+    async function notifyBackend(sid) {
+      console.log("Capture submitted, sid:", sid);
+    }
 
-    document.addEventListener(EVENT_TYPES.YV_SELFIE_CANCEL, function (event) {
-      console.log("Canceled");
+    document.addEventListener(EVENT_TYPES.YV_SELFIE_NEXT_STEP, async function (event) {
+      const detail = event.detail;
+      if (!isSealed(detail)) {
+        status.textContent = "Invalid capture event.";
+        document.dispatchEvent(new CustomEvent(EVENT_TYPES.YV_SELFIE_RESPONSE_NEXT_STEP));
+        return;
+      }
 
-      //Interact with a web component
-      document.dispatchEvent(
-        new CustomEvent(EVENT_TYPES.YV_SELFIE_RESPONSE_CANCEL),
-      );
+      submitted = true;
+      try {
+        await postSealed(detail);
+      } catch (error) {
+        // Not final: a request cut off on the way still ends with a verdict, and one that never
+        // arrived ends with a reject at the session timeout. Your backend reads it from the result.
+        console.warn("Capture submission did not confirm; the result will tell", error);
+      }
+      await notifyBackend(detail.sid);
+      status.textContent = "Capture submitted. Your backend now pulls the result.";
+      document.dispatchEvent(new CustomEvent(EVENT_TYPES.YV_SELFIE_RESPONSE_NEXT_STEP));
+    });
+
+    // A capture the component blocked itself: forwarded too, so the transaction is rejected now
+    // rather than at the session timeout. The component expects no response event.
+    document.addEventListener(EVENT_TYPES.YV_SELFIE_BLOCKED_ATTEMPT, function (event) {
+      if (!isSealed(event.detail)) return;
+      postSealed(event.detail).catch((error) => console.error("Failed to report blocked attempt", error));
+    });
+
+    // This element's single capture is over. Not a verdict: any script on the page could send it.
+    // "not_submitted" means no attest will come for this txn; another try needs a new license.
+    document.addEventListener(EVENT_TYPES.YV_SELFIE_SESSION_ENDED, function (event) {
+      const reason = event.detail && event.detail.reason;
+      webcam.remove();
+      if (!submitted && reason === "not_submitted") {
+        status.textContent = "Session ended without a capture. To try again, get a new license.";
+      }
+    });
+
+    document.addEventListener(EVENT_TYPES.YV_SELFIE_CANCEL, function () {
+      status.textContent = "Cancelled.";
+      document.dispatchEvent(new CustomEvent(EVENT_TYPES.YV_SELFIE_RESPONSE_CANCEL));
     });
   </script>
 </html>
